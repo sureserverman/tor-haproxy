@@ -11,6 +11,32 @@ COPY bridge-eval/go.mod bridge-eval/*.go ./
 RUN GOARCH="$TARGETARCH" GOARM="${TARGETVARIANT#v}" \
     go build -trimpath -ldflags='-s -w' -o /out/bridge-eval .
 
+# --- lyrebird builder ------------------------------------------------------
+# Cross-compiles lyrebird v0.10.2 from the Tor Project GitLab source. Alpine
+# 3.24, 3.25 and edge still ship 0.8.1-r7, whose Go modules include pion/dtls
+# v3.0.4 (CVE-2026-135388, CVE-2026-135389). Upstream 0.10.2 uses pion/dtls
+# v3.1.14. The release tarball is pinned by tag and SHA-256 (commit
+# 0b5d00a0abb2ba558b242713be19a96b377a64fd) so a moved tag fails the build.
+# Pure-Go, CGO-free, so it builds for amd64 / armv7 / arm64 / riscv64 from
+# any BUILDPLATFORM. GOTOOLCHAIN=local keeps the compile on the image
+# toolchain; GOPROXY stays default because lyrebird has module deps.
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS lyrebird-build
+ARG TARGETOS
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG LYREBIRD_VERSION=0.10.2
+ARG LYREBIRD_SHA256=d57a02f255594a6851533f87ca35cd3e9ebb1ec51496017bee27bc92cd64455a
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local
+WORKDIR /src
+RUN wget -O /tmp/lyrebird.tar.gz \
+        "https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/-/archive/${LYREBIRD_VERSION}/lyrebird-${LYREBIRD_VERSION}.tar.gz" \
+    && echo "${LYREBIRD_SHA256}  /tmp/lyrebird.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/lyrebird.tar.gz --strip-components=1 \
+    && rm /tmp/lyrebird.tar.gz
+RUN GOOS="$TARGETOS" GOARCH="$TARGETARCH" GOARM="${TARGETVARIANT#v}" \
+    go build -trimpath -ldflags="-s -w -X main.lyrebirdVersion=${LYREBIRD_VERSION}" \
+    -o /out/lyrebird ./cmd/lyrebird
+
 # alpine 3.22 ships haproxy 3.2.16 (3.21 had 3.0.20). 3.1+ is needed for the
 # `init-state down` server keyword used in haproxy.cfg — it lets the
 # .onion primary start in DOWN state and promote to UP only after its first
@@ -31,17 +57,6 @@ ENV APP_USER=app
 ENV APP_DIR="/$APP_USER"
 ENV DATA_DIR="$APP_DIR/data"
 ENV CONF_DIR="$APP_DIR/conf"
-
-# lyrebird release pin, from the stable v3.24/community repository that
-# matches the alpine base above (edge's riscv64 index lagged its other
-# arches, so an edge pin could not build all four platforms). Bump when
-# v3.24 ships a new `0.8.1-rN` revision, and move the repository with the
-# base image's minor version. The version is hard-pinned (`=`) on the apk
-# add line, so a moved repository fails the build with
-# `breaks: world[lyrebird=…]` instead of shipping an unpinned package.
-# Override at build time with `--build-arg LYREBIRD_VERSION=…` to test a
-# bump without committing.
-ARG LYREBIRD_VERSION=0.8.1-r7
 
 RUN apk add --no-cache ca-certificates
 
@@ -85,8 +100,6 @@ WORKDIR $APP_DIR
 RUN apk -U --no-cache upgrade \
     && apk add --no-cache tor haproxy bind-tools tini socat \
     && apk add --no-cache --virtual .setcap-deps libcap \
-    && apk add --no-cache "lyrebird=${LYREBIRD_VERSION}" \
-        --repository=https://dl-cdn.alpinelinux.org/alpine/v3.24/community/ \
     && setcap 'cap_net_bind_service=+ep' /usr/sbin/haproxy \
     && apk del .setcap-deps
 
@@ -97,6 +110,7 @@ COPY --chown=root:root --chmod=755 probe-primary.sh /bin/probe-primary.sh
 COPY --chown=root:root --chmod=755 start.sh /bin/
 COPY --chown=root:root --chmod=755 route-probe.sh /usr/local/bin/nice-dns-route-probe
 COPY --from=bridge-eval-build --chown=root:root --chmod=755 /out/bridge-eval /bin/bridge-eval
+COPY --from=lyrebird-build --chown=root:root --chmod=755 /out/lyrebird /usr/bin/lyrebird
 
 # Healthy only when an authenticated DNS response comes back through the
 # legacy listener: nice-dns-route-probe verifies the certificate chain and the
